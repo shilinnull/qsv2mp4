@@ -1,0 +1,11 @@
+/build/
+/dist/
+/.toolchain/
+/MP4/
+*.qsv
+*.QSV
+*.mp4
+*.sqlite*
+*.user
+.qsvjob-*/
+/原件缺失清单*.csv
