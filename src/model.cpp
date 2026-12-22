@@ -1,5 +1,39 @@
 #include "app.h"
 
+SourceState Item::sourceState() const {
+    return status == Failed ? SourceState(meta.value("sourceState").toInt()) : SourceState::Match;
+}
+
+bool Item::missingCandidate() const {
+    return status == Failed && (sourceState() == SourceState::Missing ||
+        msg == "源文件已被移动或更改，请移除后重新添加。");
+}
+
+QString Item::statusText() const {
+    if (sourceState() == SourceState::Missing) return "缺少原件";
+    if (sourceState() == SourceState::Changed) return "原件已变";
+    return labels.value(status);
+}
+
+QString Item::sourceHint() const {
+    if (sourceState() == SourceState::Missing)
+        return "缺少原件。请将原文件放回原路径，保留文件大小和修改时间，再点击“重试失败”。";
+    if (sourceState() == SourceState::Changed)
+        return "原件已变化。请核对文件大小和修改时间，恢复原文件后再重试。";
+    if (missingCandidate())
+        return "原件待核对。点击“重试失败”检查原路径、文件大小和修改时间。";
+    return {};
+}
+
+QString Item::logText() const {
+    const auto hint = sourceHint();
+    if (hint.isEmpty()) return log;
+    QString text = hint;
+    if (!msg.isEmpty() && msg != hint) text += "\n上次提示  " + msg;
+    if (!log.isEmpty()) text += "\n\n" + log;
+    return text;
+}
+
 QString sizeText(qint64 n) {
     if (n < 0) return "—";
     static const QStringList units{"B", "KB", "MB", "GB", "TB", "PB", "EB"};
@@ -64,7 +98,10 @@ QVariant TaskModel::data(const QModelIndex &idx, int role) const {
             if (!t->eta.isEmpty()) parts << "剩余 " + t->eta;
             return parts.join("  ·  ");
         }
-        if (col == 3 && !t->msg.isEmpty()) return t->msg;
+        if (col == 3) {
+            const auto hint = t->sourceHint();
+            return hint.isEmpty() ? t->msg : hint;
+        }
         if (col == 4) return "更多操作";
         return {};
     }
@@ -75,7 +112,7 @@ QVariant TaskModel::data(const QModelIndex &idx, int role) const {
     case 2:
         if (history) return t->date;
         return QString::number(t->status == Done ? 100 : int(qBound(0., t->progress, 99.))) + "%";
-    case 3: return labels.value(t->status);
+    case 3: return t->statusText();
     case 4: if (role == Qt::AccessibleTextRole) return "更多操作";
     }
     return {};
@@ -231,7 +268,7 @@ void TaskView::paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelI
         case Failed: fg = tone("#bc3d38", "#ffa09d"); bg = tone("#ffedeb", "#512c30"); break;
         default: break;
         }
-        const int badgeWidth = qMin(width, text.size() > 2 ? 73 : 61);
+        const int badgeWidth = qMin(width, text.size() >= 4 ? 85 : text.size() > 2 ? 73 : 61);
         rounded(QRectF(x, y - 13, badgeWidth, 26), bg, 8);
         rounded(QRectF(x + 10, y - 3, 6, 6), fg, 3);
         draw(QRect(x + 22, y - 13, badgeWidth - 24, 26), text, fg, 12, QFont::Medium);

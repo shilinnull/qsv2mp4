@@ -5,6 +5,7 @@
 #include <memory>
 
 enum Status { Ready, Working, Paused, Done, Failed, Stopped };
+enum class SourceState { Match, Missing, Changed };
 const QStringList labels{"等待中", "转换中", "已暂停", "已完成", "失败", "已取消"};
 const QStringList modes{"原画质优先", "兼容模式 · H.264", "压缩模式"};
 struct Item {
@@ -18,6 +19,11 @@ struct Item {
     Status status = Ready;
     Job *job = nullptr;
     bool canceled = false, removed = false, previewAttempted = false;
+    SourceState sourceState() const;
+    bool missingCandidate() const;
+    QString statusText() const;
+    QString sourceHint() const;
+    QString logText() const;
 };
 using Entry = std::shared_ptr<Item>;
 QString sizeText(qint64 n);
@@ -87,7 +93,7 @@ class App final : public QMainWindow {
     QThreadPool probes;
     bool dark = false, processing = false, closing = false, quitNow = false, testing = false,
          diskPaused = false;
-    bool eventQueued = false, retryScanning = false, checkingOutputs = false;
+    bool eventQueued = false, retryScanning = false, checkingOutputs = false, removingMissing = false;
     int activePreviews = 0;
     QString retryNotice;
     int imports = 0, selectedFilter = -1, sessionOk = 0, sessionFail = 0, nextNumber = 1;
@@ -118,13 +124,15 @@ class App final : public QMainWindow {
     void showNaming();
     void setFilter(int);
     void play(Entry);
-    void erase(Entry);
+    void erase(Entry, bool alreadyDeleted = false);
     void reorder(Entry, int);
     void clearHistory();
     void save(Entry, bool historic = false);
     void restore();
     void checkOutputs();
     void retryAvailable();
+    bool canRemoveMissing() const;
+    void removeMissing(QSet<QString> confirmed = {});
     void probeVisibleRows();
     void maybeProbe(Entry);
     JobOptions options(Entry, int) const;

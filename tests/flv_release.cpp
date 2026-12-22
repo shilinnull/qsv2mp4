@@ -106,34 +106,59 @@ static void test(const QString &exe) {
               QString::fromUtf8(result.err.right(1000)));
         return result;
     };
-    auto packetTimes = [&](const QString &path) {
-        const auto data = run(ffprobe, {"-v", "error", "-select_streams", "v:0", "-show_entries",
-                              "packet=pts_time,dts_time", "-of", "json", path});
-        const auto packets = QJsonDocument::fromJson(data.out).object()["packets"].toArray();
-        check(packets.size() == 250, path + " expected 250 video packets");
-        QList<qint64> pts;
+    struct Packets {
+        QList<qint64> videoPts;
+        QStringList videoHashes, audioHashes;
+        bool bFrames = false;
+        QList<qint64> orderedTimes() const {
+            auto times = videoPts;
+            std::sort(times.begin(), times.end());
+            return times;
+        }
+    };
+    auto inspect = [&](const QString &path) {
+        const auto data = run(ffprobe, {"-v", "error", "-show_data_hash", "sha256", "-show_entries",
+            "stream=codec_name,has_b_frames:packet=stream_index,pts_time,dts_time,data_hash",
+            "-of", "json", path});
+        const auto json = QJsonDocument::fromJson(data.out).object();
+        const auto streams = json["streams"].toArray();
+        check(streams.size() == 2 && streams[0].toObject()["codec_name"] == "h264" &&
+              streams[1].toObject()["codec_name"] == "aac", path + " expected H.264 and AAC");
+        const auto packets = json["packets"].toArray();
+        Packets media;
+        media.bFrames = streams[0].toObject()["has_b_frames"].toInt() > 0;
         qint64 previous = 0;
         for (const auto &value : packets) {
             const auto packet = value.toObject();
+            const auto hash = packet["data_hash"].toString();
+            check(hash.startsWith("SHA256:"), path + " missing packet hash");
+            if (packet["stream_index"].toInt(-1) == 1) {
+                media.audioHashes.append(hash);
+                continue;
+            }
+            check(packet["stream_index"].toInt(-1) == 0, path + " unexpected stream");
             bool p, d;
             const auto presentation = qRound64(packet["pts_time"].toString().toDouble(&p) * 1000000.);
             const auto decode = qRound64(packet["dts_time"].toString().toDouble(&d) * 1000000.);
-            check(p && d && (pts.isEmpty() || decode > previous), path + " missing time or invalid DTS");
+            check(p && d && presentation >= decode && (media.videoPts.isEmpty() || decode > previous),
+                  path + " missing time or invalid DTS");
             previous = decode;
-            pts.append(presentation);
+            media.videoPts.append(presentation);
+            media.videoHashes.append(hash);
         }
-        std::sort(pts.begin(), pts.end());
-        check(std::adjacent_find(pts.begin(), pts.end()) == pts.end(), path + " duplicate PTS");
-        return pts;
+        check(media.videoPts.size() == 250 && !media.audioHashes.isEmpty(),
+              path + " expected 250 video packets and audio");
+        return media;
     };
     const QStringList ff{"-nostdin", "-v", "error", "-threads", "1", "-filter_threads", "1"};
-    auto verify = [&](const QString &path, bool demux) {
+    enum class Decode { Clean, RoundedClock, DuplicatePts };
+    auto verify = [&](const QString &path, Decode expected = Decode::Clean) {
         auto args = ff;
         args << "-xerror" << "-err_detect" << "explode" << "-i" << path << "-map" << "0:V:0"
-             << "-map" << "0:a" << "-fps_mode:v" << "passthrough";
-        if (demux) args << "-enc_time_base:v" << "demux";
+             << "-map" << "0:a" << "-fps_mode:v" << "passthrough" << "-threads:v" << "1";
+        if (expected != Decode::RoundedClock) args << "-enc_time_base:v" << "demux";
         const auto err = run(ffmpeg, args << "-f" << "null" << "-").err;
-        check(demux ? err.isEmpty() : err.contains("non monotonically increasing dts"),
+        check(expected == Decode::Clean ? err.isEmpty() : err.contains("non monotonically increasing dts"),
               path + " unexpected decoder diagnostics " + QString::fromUtf8(err.right(500)));
     };
     run(ffmpeg, ff + QStringList{"-f", "lavfi", "-i", "testsrc2=d=5:s=224x126:r=25", "-f", "lavfi",
@@ -148,23 +173,56 @@ static void test(const QString &exe) {
     const auto copied = run(ffmpeg, ff + QStringList{"-fflags", "+genpts", "-f", "concat", "-safe",
         "1", "-i", "segments.ffconcat", "-c", "copy", "-f", "mp4", rounded});
     check(copied.err.contains("Missing AMF_END_OF_OBJECT"), "Missing AMF regression stimulus");
-    const auto reference = packetTimes(rounded);
+    const auto reference = inspect(rounded).orderedTimes();
     check(reference[125] - reference[124] == 13000, "Expected a 13 ms boundary interval");
-    verify(rounded, false);
-    verify(rounded, true);
+    verify(rounded, Decode::RoundedClock);
+    verify(rounded);
     QTextStream(stdout) << "PASS reproduced malformed AMF and 25 fps clock rounding" << Qt::endl;
 
+    // With B frames packet order differs from presentation order. Repeat the
+    // previous display time only at packet #126. Give DTS one extra frame of
+    // lead so the decoder's fallback to DTS cannot mask the repeated PTS.
+    const auto normal = tmp.filePath("normal.mp4");
+    run(ffmpeg, ff + QStringList{"-f", "lavfi", "-i", "testsrc2=d=10:s=224x126:r=25",
+        "-f", "lavfi", "-i", "sine=d=10", "-c:v", "libx264", "-bf", "2", "-g", "25",
+        "-x264-params", "b-adapt=0:scenecut=0", "-threads:v", "1", "-c:a", "aac",
+        "-video_track_timescale", "1000", normal});
+    const auto clean = inspect(normal);
+    const auto normalTimes = clean.orderedTimes();
+    for (int i = 0; i < normalTimes.size(); ++i)
+        check(normalTimes[i] == i * 40000, "Unexpected 25 fps test timeline");
+    auto repeatTime = [&](const QString &name, qint64 originalPts) {
+        const auto packet = clean.videoPts.indexOf(originalPts);
+        const auto path = tmp.filePath(name + ".qsv");
+        check(packet >= 0 && clean.bFrames, "Missing B-frame test packet");
+        const auto filter = QString("setts=pts=if(eq(N\\,%1)\\,PTS-40\\,PTS):dts=DTS-40").arg(packet);
+        run(ffmpeg, ff + QStringList{"-i", normal, "-map", "0", "-c", "copy", "-bsf:v", filter,
+            "-video_track_timescale", "1000", "-f", "mp4", path});
+        const auto repeated = inspect(path);
+        auto damagedPts = clean.videoPts;
+        damagedPts[packet] -= 40000;
+        check(repeated.videoPts == damagedPts, "Failed to create a single repeated timestamp");
+        verify(path, Decode::DuplicatePts);
+        return repeated;
+    };
+    const auto repeated = repeatTime("duplicate", 5120000);
+    // An unbounded repeat on the very last displayed frame cannot safely be interpolated.
+    repeatTime("tail", normalTimes.last());
+    QTextStream(stdout) << "PASS reproduced genuine repeated PTS during strict decode" << Qt::endl;
+
     const auto continuous = fixture(a, b);
-    QMap<QString, QByteArray> inputs{{"continuous", continuous}, {"restart", fixture(a, a)},
-                                    {"broken", continuous.chopped(4096)}, {"rounded", readFile(rounded)}};
+    writeFile(tmp.filePath("continuous.qsv"), continuous);
+    writeFile(tmp.filePath("restart.qsv"), fixture(a, a));
+    writeFile(tmp.filePath("broken.qsv"), continuous.chopped(4096));
+    QMap<QString, QByteArray> inputs;
     const QDir out(tmp.filePath("out"));
     QStringList args{"--batch-test", out.path(), "0"};
-    for (auto it = inputs.cbegin(); it != inputs.cend(); ++it) {
-        const auto path = tmp.filePath(it.key() + ".qsv");
-        if (it.key() != "rounded") writeFile(path, it.value());
+    for (const QString name : {"broken", "continuous", "duplicate", "restart", "rounded", "tail"}) {
+        const auto path = tmp.filePath(name + ".qsv");
+        inputs.insert(name, readFile(path));
         args << path;
     }
-    run(exe, args, 5); // Deliberately includes one truncated source.
+    run(exe, args, 5); // The truncated source and unsafe trailing repeat should fail.
     const auto reports = out.entryList({"result-*.json"}, QDir::Files);
     check(reports.size() == 1, "Expected one batch result");
     const auto results = QJsonDocument::fromJson(readFile(out.filePath(reports.first()))).array();
@@ -176,21 +234,32 @@ static void test(const QString &exe) {
         check(readFile(tmp.filePath(name + ".qsv")) == inputs.take(name), "Source changed " + name);
         const auto output = out.filePath(name + ".mp4");
         const auto status = result["status"].toString();
-        if (name == "broken") {
-            check(status == "失败" && !QFileInfo::exists(output), "Truncated input accepted");
-            QTextStream(stdout) << "PASS rejected truncated source" << Qt::endl;
+        if (name == "broken" || name == "tail") {
+            check(status == "失败" && !QFileInfo::exists(output), name + " input accepted");
+            QTextStream(stdout) << "PASS safely rejected " << name << Qt::endl;
             continue;
         }
-        check(status == "已完成" && result["log"].toString().contains("已完整解码 250 帧"),
-              name + " " + result["message"].toString() + " " + result["log"].toString());
-        const auto times = packetTimes(output);
-        verify(output, true);
+        const auto log = result["log"].toString();
+        check(status == "已完成" && log.contains("已完整解码") && log.contains("250"),
+              name + " " + result["message"].toString() + " " + log);
+        const auto saved = inspect(output);
+        const auto times = saved.orderedTimes();
+        check(std::adjacent_find(times.begin(), times.end()) == times.end(), name + " duplicate PTS");
+        verify(output);
+        if (name == "duplicate") {
+            check(log.contains("已修复"), "Missing timestamp repair log");
+            check(saved.videoHashes == repeated.videoHashes && saved.audioHashes == repeated.audioHashes,
+                  "Timestamp repair changed H.264 or AAC packets");
+            check(saved.videoPts == clean.videoPts, "Timestamp repair did not restore original timing");
+            QTextStream(stdout) << "PASS repaired PTS, kept " << saved.videoHashes.size() << " H.264 and "
+                                << saved.audioHashes.size() << " AAC packets byte for byte" << Qt::endl;
+        }
         if (name == "continuous")
             check(times[125] - times[0] == 5100000, "Lost continuous 5.100 s segment timeline");
         if (name == "rounded") check(times == reference, "Rounded input timestamps changed");
         QTextStream(stdout) << "PASS " << name << " 250 unique timestamps and full decode" << Qt::endl;
     }
-    check(out.entryList({"*.mp4"}, QDir::Files).size() == 3, "Unexpected MP4 files");
+    check(out.entryList({"*.mp4"}, QDir::Files).size() == 4, "Unexpected MP4 files");
 }
 
 int main(int argc, char **argv) {

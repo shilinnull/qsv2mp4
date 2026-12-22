@@ -453,9 +453,10 @@ void App::updateAll() {
     }
     bool paused = diskPaused || count[Paused];
     retryFailed->setVisible(count[Failed] || retryScanning);
-    retryFailed->setEnabled(!retryScanning && !processing && !live && !imports);
+    retryFailed->setEnabled(!retryScanning && !removingMissing && !processing && !live && !imports);
     retryFailed->setText(retryScanning ? "  检查源文件…" : QString("  重试失败 (%1)").arg(count[Failed]));
-    start->setEnabled(!retryScanning && (processing || paused || count[Ready]));
+    bulk->setEnabled(!removingMissing);
+    start->setEnabled(!retryScanning && !removingMissing && (processing || paused || count[Ready]));
     start->setText(processing ? "  暂停全部" : paused ? "  继续转换" : "  开始转换");
     start->setIcon(symbol(processing ? "pause" : "play", "#ffffff"));
     stop->setVisible(processing || live || paused);
@@ -477,7 +478,9 @@ void App::updateAll() {
         slide->stop();
         bar->setValue(value);
     }
-    if (retryScanning)
+    if (removingMissing)
+        details->setText("正在核对缺失记录…");
+    else if (retryScanning)
         details->setText("正在检查失败任务的源文件…");
     else if (imports)
         details->setText("正在扫描文件…");
@@ -489,12 +492,14 @@ void App::updateAll() {
         details->setText(QString("完成 %1/%2").arg(count[Done]).arg(n) +
                          (count[Failed] ? QString("  ·  %1 失败").arg(count[Failed]) : "") +
                          (eta.isEmpty() ? "" : "  ·  " + eta));
-    if (!processing && !retryScanning && retryNotice.isEmpty() && count[Failed])
+    if (!processing && !retryScanning && !removingMissing && retryNotice.isEmpty() && count[Failed])
         for (auto &t : queue.items)
             if (t->status == Failed) {
-                details->setText(details->text() + "  ·  " + t->msg);
+                const auto hint = t->sourceHint();
+                details->setText(details->text() + "  ·  " + (hint.isEmpty() ? t->msg : hint));
                 break;
             }
+    details->setWordWrap(!retryNotice.isEmpty() && !processing);
     details->setToolTip(details->text());
     tray->setToolTip(QString("轻转 QSV    %1%   %2/%3 已完成").arg(value / 10).arg(count[Done]).arg(n));
     if (!testing && isVisible())
@@ -562,6 +567,8 @@ void App::showTasksMenu() {
     auto preview = m.addAction("预览输出文件名");
     auto failed = m.addAction("重试失败任务（检查原件）");
     failed->setEnabled(retryFailed->isEnabled() && !retryFailed->isHidden());
+    auto missing = m.addAction("移除原件缺失的失败记录…");
+    missing->setEnabled(canRemoveMissing());
     auto canceled = m.addAction("恢复已取消任务");
     m.addSeparator();
     auto logs = m.addAction("导出任务日志");
@@ -582,6 +589,10 @@ void App::showTasksMenu() {
     }
     if (a == failed) {
         retryAvailable();
+        return;
+    }
+    if (a == missing) {
+        removeMissing();
         return;
     }
     if (a == all &&
@@ -605,7 +616,7 @@ void App::showTasksMenu() {
     schedule();
 }
 void App::showTaskMenu(Entry t, QPoint pt, bool hist) {
-    if (!t)
+    if (!t || removingMissing)
         return;
     QMenu m(this);
     m.addAction("视频信息与日志", this, [this, t] { showDetails(t); });
@@ -669,16 +680,18 @@ void App::showDetails(Entry t) {
     auto info = label(infoText(t) + (t->applied >= 0 ? "    ·    " + modes.value(t->applied) : ""), "muted");
     info->setWordWrap(true);
     layout->addWidget(info);
-    auto desc = label(labels[t->status] + "    " + t->msg);
+    const auto hint = t->sourceHint();
+    auto desc = label(hint.isEmpty() ? t->statusText() + "    " + t->msg : hint);
     desc->setWordWrap(true);
     desc->setTextInteractionFlags(Qt::TextSelectableByMouse);
     layout->addWidget(desc);
     auto txt = new QPlainTextEdit;
     txt->setReadOnly(true);
+    const auto log = t->logText();
     txt->setPlainText("原始文件   " + sizeText(t->bytes) + "\n" + QDir::toNativeSeparators(t->path) +
                       "\n\n输出文件   " + (t->outputSize ? sizeText(t->outputSize) : "—") + "\n" +
                       QDir::toNativeSeparators(t->target) + "\n\n转换日志\n" +
-                      (t->log.isEmpty() ? "暂无日志" : t->log));
+                      (log.isEmpty() ? "暂无日志" : log));
     layout->addWidget(txt, 1);
     auto btns = row();
     auto saveLog = button("  导出日志", "log");
@@ -704,8 +717,8 @@ void App::exportLog(Entry t) {
     QSaveFile f(name);
     if (f.open(QIODevice::WriteOnly)) {
         for (auto &i : list)
-            f.write((i->date + "   " + labels[i->status] + "   " + i->msg + "\n" + i->path + "\n" +
-                     i->target + "\n" + infoText(i) + "\n" + i->log + "\n\n")
+            f.write((i->date + "   " + i->statusText() + "   " + i->msg + "\n" + i->path + "\n" +
+                     i->target + "\n" + infoText(i) + "\n" + i->logText() + "\n\n")
                         .toUtf8());
         if (f.commit())
             return;

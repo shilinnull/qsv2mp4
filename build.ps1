@@ -66,7 +66,7 @@ try {
     Invoke-BuildTool $cmake @('-S', $PSScriptRoot, '-B', $build, '-G', 'Ninja',
         '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_PREFIX_PATH=$QtDir", "-DCMAKE_MAKE_PROGRAM=$ninja")
     $targets = @('LightQSV')
-    if (!$BuildOnly) { $targets += @('AudioLayoutCheck', 'FlvReleaseCheck') }
+    if (!$BuildOnly) { $targets += @('AudioLayoutCheck', 'FlvReleaseCheck', 'TimestampCheck') }
     Invoke-BuildTool $cmake (@('--build', $build, '--parallel', $Jobs, '--target') + $targets)
     $exe = (Get-Item -LiteralPath "$build\LightQSV.exe").FullName
     Write-Host "构建完成  $exe"
@@ -125,6 +125,7 @@ try {
     Write-Host '正在检查内嵌音轨识别和异常索引拒绝逻辑'
     Invoke-BuildTool "$build\AudioLayoutCheck.exe" @()
     Write-Host '正在用绿色版检查 FLV 分段、时间戳及损坏输入处理'
+    Invoke-BuildTool "$build\TimestampCheck.exe" @()
     Invoke-BuildTool "$build\FlvReleaseCheck.exe" @("$package\$name.exe")
 
     Write-Host '正在压缩绿色版'

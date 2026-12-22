@@ -21,6 +21,7 @@ if ($LASTEXITCODE -ne 0) { throw "Queue tests failed" }
 #define private public
 #include "app.h"
 #undef private
+#undef main
 #define main unusedApplicationMain
 #include "../src/main.cpp"
 #undef main
@@ -76,6 +77,39 @@ void write(const QString &path) {
     QFile f(path);
     check(f.open(QFile::WriteOnly | QFile::NewOnly) && f.write("test") == 4, "Fixture creation failed");
 }
+void confirmMissing(App &w, const QList<Entry> &expected, bool accept,
+                    std::function<void()> beforeClick = {}) {
+    bool inspected = false;
+    QString observed;
+    QTimer timer;
+    QObject::connect(&timer, &QTimer::timeout, &w, [&] {
+        auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+        if (!box) return;
+        timer.stop();
+        observed = box->text() + " " + (box->defaultButton() ? box->defaultButton()->text() : "") +
+                   "\n" + box->detailedText();
+        inspected = box->text().contains(QString("移除 %1 条").arg(expected.size())) &&
+                    box->defaultButton() && box->defaultButton()->text() == "取消" &&
+                    box->detailedText().split('\n').size() == expected.size();
+        for (auto &t : expected)
+            inspected &= box->detailedText().contains(QString("#%1  %2").arg(t->pos)
+                                                      .arg(QDir::toNativeSeparators(t->path)));
+        if (beforeClick) beforeClick();
+        if (accept)
+            for (auto button : box->buttons())
+                if (box->buttonRole(button) == QMessageBox::DestructiveRole) {
+                    button->click();
+                    return;
+                }
+        box->reject();
+    });
+    timer.start(5);
+    w.removeMissing();
+    check(w.removingMissing && !w.start->isEnabled(), "Removal scan not guarded");
+    until([&] { return !w.removingMissing; });
+    check(inspected, "Wrong count, default button or paths in confirmation: " + observed +
+                     "\n" + w.retryNotice);
+}
 void execute(QString program, QStringList args) {
     QProcess p;
     p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) {
@@ -87,6 +121,84 @@ void execute(QString program, QStringList args) {
           program + " failed " + QString::fromUtf8(p.readAllStandardError()));
 }
 
+void testRemoval() {
+    int expectedHistory = 0;
+    QString removedId;
+    session([&](App &w) {
+        const auto dir = dataRoot() + "/missing";
+        check(QDir().mkpath(dir + "/offline"), "Missing directory fixture");
+        for (int i = 0; i < 6; ++i)
+            write(dir + "/" + QString::number(i) + ".qsv");
+        write(dir + "/offline/7.qsv");
+        add(w, {dir});
+        check(w.queue.rowCount() == 7, "Missing fixture import");
+        const auto files = w.queue.items;
+        const auto lost = files[0], restored = files[1], changed = files[2], other = files[3];
+        const auto waiting = files[4], touched = files[5], offline = files[6];
+        check(offline->path.contains("/offline/"), "Offline fixture not last");
+        const QString legacy = "源文件已被移动或更改，请移除后重新添加。";
+        for (const auto &t : {lost, restored, changed, other, offline}) {
+            t->status = Failed;
+            t->msg = t == other ? "non monotonically increasing dts" : legacy;
+            w.save(t);
+        }
+        auto record = std::make_shared<Item>(*lost);
+        record->id = QUuid::createUuid().toString();
+        w.save(record, true);
+        w.history.add({record}, true);
+        expectedHistory = w.history.rowCount();
+        removedId = lost->id;
+        for (const auto &t : {lost, restored, other, waiting})
+            check(QFile::rename(t->path, t->path + ".moved"), "Hide test file");
+        check(QDir().rename(dir + "/offline", dir + "/away"), "Hide parent directory");
+        QFile altered(changed->path);
+        check(altered.open(QFile::Append) && altered.write("x") == 1, "Change old failure source");
+        altered.close();
+        QFile touch(touched->path);
+        check(touch.open(QFile::ReadWrite) &&
+              touch.setFileTime(QDateTime::fromMSecsSinceEpoch(touched->modified + 5000),
+                                QFileDevice::FileModificationTime), "Change timestamp only");
+        touch.close();
+        w.updateAll();
+        w.activePreviews = 1;
+        check(!w.canRemoveMissing(), "Allowed removal while probing");
+        w.activePreviews = 0;
+        confirmMissing(w, {lost, restored}, false);
+        check(w.queue.rowCount() == 7, "Canceled removal changed queue");
+        bool restoredOK = false;
+        confirmMissing(w, {lost, restored}, true, [&] {
+            restoredOK = QFile::rename(restored->path + ".moved", restored->path);
+        });
+        check(restoredOK && w.queue.rowCount() == 7 && w.retryNotice.contains("未移除"),
+              "Changed set did not abort removal");
+        confirmMissing(w, {lost}, true);
+        check(w.queue.rowCount() == 6 && !w.queue.items.contains(lost) &&
+              w.history.rowCount() == expectedHistory && w.retryNotice.contains("已移除 1") &&
+              QFileInfo::exists(lost->path + ".moved") && QFileInfo::exists(restored->path) &&
+              QFileInfo(changed->path).size() == 5 && QFileInfo::exists(dir + "/away/7.qsv"),
+              "Removal affected a file, history or unrelated queue item");
+        pass("Queue-only removal, cancel, changed set, offline directory and existing file safeguards");
+        w.run(waiting);
+        w.run(touched);
+        until([&] { return !w.eventQueued; });
+        check(waiting->status == Failed && waiting->sourceState() == SourceState::Missing &&
+              touched->status == Failed && touched->sourceState() == SourceState::Changed &&
+              !w.processing && !waiting->job && !touched->job, "Preflight source classification");
+        expectedHistory += 2;
+        w.retryFailed->click();
+        until([&] { return !w.retryScanning; });
+        check(restored->status == Ready && w.retryNotice == "加入等待 1 · 缺少原件 3 · 已变化 2",
+              "Legacy status recovery");
+        pass("Legacy messages, missing waiting items and timestamp-only changes");
+    });
+    session([&](App &w) {
+        check(w.queue.rowCount() == 6 && w.history.rowCount() == expectedHistory,
+              "Queue-only deletion did not persist");
+        for (const auto &t : w.queue.items)
+            check(t->id != removedId, "Missing item reappeared");
+        pass("Removal persisted without deleting historical rows");
+    });
+}
 void tests() {
     setPref("cleanup", 0);
     setPref("toast", false);
@@ -153,6 +265,7 @@ void tests() {
             auto t = w.queue.items.at(i);
             t->status = Failed;
             t->msg = i % 2 ? "缺少独立音轨索引" : "non monotonically increasing dts";
+            t->log = "原始失败日志";
             t->progress = 99;
             w.save(t);
         }
@@ -174,17 +287,35 @@ void tests() {
         check(w.queue.items[12]->status == Failed && w.queue.items[69]->status == Failed,
               "Missing or changed file requeued");
         check(completed->status == Done && completed->target == "untouched", "Changed completed row");
-        check(w.retryNotice.contains("368") && w.retryNotice.contains("跳过 2"), "Retry summary");
+        check(w.retryNotice == "加入等待 368 · 缺少原件 1 · 已变化 1" &&
+              w.details->text() == w.retryNotice, "Retry summary");
+        check(w.queue.index(12, 3).data().toString() == "缺少原件" &&
+              w.queue.index(69, 3).data().toString() == "原件已变" &&
+              w.queue.items[12]->logText().contains("缺少原件") &&
+              w.queue.items[12]->logText().contains("原始失败日志") &&
+              w.queue.items[12]->logText().contains("non monotonically") &&
+              w.retryFailed->text().contains("(2)"), "Source diagnostics or failure counts");
         for (int i = 0; i < 370; ++i) {
             auto t = w.queue.items.at(i);
             if (i != 12 && i != 69)
                 check(t->status == Ready && !t->job && t->progress == 0, "Unexpected retry state");
         }
-        pass("370 failures restored, 368 requeued, 2 changed or missing skipped, no auto-start");
+        pass("370 failures restored, 368 requeued, 1 missing and 1 changed, no auto-start");
     });
     session([&](App &w) {
-        check(w.queue.items[0]->status == Ready && w.queue.items[12]->status == Failed,
+        const auto t = w.queue.items[12];
+        check(w.queue.items[0]->status == Ready && t->status == Failed &&
+              t->sourceState() == SourceState::Missing,
               "Requeue failed to persist");
+        w.retry(t);
+        check(t->status == Failed && !w.processing, "Single retry bypassed source check");
+        check(QFile::rename(imports + "/moved", t->path), "Restore missing fixture");
+        w.retryFailed->click();
+        until([&] { return !w.retryScanning; });
+        check(w.retryNotice == "加入等待 1 · 缺少原件 0 · 已变化 1" && !w.processing &&
+              t->status == Ready && !t->meta.contains("sourceState") &&
+              w.queue.items[69]->status == Failed, "Restored source did not requeue");
+        pass("Missing source survives restart and requeues only after restoration");
         w.db.transaction();
         while (!w.queue.items.isEmpty()) w.erase(w.queue.items.last());
         check(w.db.commit() && w.paths.isEmpty(), "Queue erase");
@@ -272,6 +403,11 @@ int main(int argc, char **argv) {
     app.setQuitOnLastWindowClosed(false);
     app.setStyle("Fusion");
     try {
+        // Batch-mode conversions call qApp->exit(), so test the modal
+        // confirmation first, in a separate private queue.
+        app.setProperty("testRoot", temp.path() + "/removal");
+        testRemoval();
+        app.setProperty("testRoot", temp.path());
         tests();
         config().sync();
         return 0;

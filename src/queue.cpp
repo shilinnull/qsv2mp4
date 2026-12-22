@@ -66,16 +66,47 @@ QList<ImportFile> discover(QStringList input, bool recursive) {
               [&](const ImportFile &a, const ImportFile &b) { return sorter.compare(a.path, b.path) < 0; });
     return files;
 }
-bool stillSame(const Entry &t) {
-    QFileInfo f(t->path);
-    return f.isFile() && f.size() == t->bytes && f.lastModified().toMSecsSinceEpoch() == t->modified;
-}
 // The worker receives snapshots, never shared Item instances or SQLite handles.
 // File status queries on hundreds of USB or network paths can take seconds.
 struct FileStamp {
     QString id, path;
     qint64 bytes, modified;
 };
+SourceState checkSource(const FileStamp &item) {
+    QFileInfo f(item.path);
+    if (item.path.isEmpty() || !f.exists())
+        return SourceState::Missing;
+    if (!f.isFile() || f.isSymLink() || f.size() != item.bytes ||
+        f.lastModified().toMSecsSinceEpoch() != item.modified)
+        return SourceState::Changed;
+    return SourceState::Match;
+}
+SourceState checkItem(const Entry &t) {
+    return checkSource({t->id, t->path, t->bytes, t->modified});
+}
+using SourceChecks = QHash<QString, SourceState>;
+SourceChecks checkSources(const QList<FileStamp> &files) {
+    SourceChecks results;
+    for (const auto &item : files)
+        results.insert(item.id, checkSource(item));
+    return results;
+}
+// An inaccessible path, an offline drive and a missing directory must never
+// qualify for removal. Require Windows to report the file itself as absent.
+QSet<QString> missingFiles(const QMap<QString, QString> &paths) {
+    QSet<QString> matches;
+    for (auto it = paths.cbegin(); it != paths.cend(); ++it) {
+        QFileInfo file(it.value());
+        if (!file.isAbsolute() || file.suffix().compare("qsv", Qt::CaseInsensitive) ||
+            !QFileInfo(file.absolutePath()).isDir())
+            continue;
+        const auto path = QDir::toNativeSeparators(file.absoluteFilePath()).toStdWString();
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetLastError() == ERROR_FILE_NOT_FOUND)
+            matches.insert(it.key());
+    }
+    return matches;
+}
 QSet<QString> matchingFiles(const QList<FileStamp> &files) {
     QSet<QString> matches;
     for (const auto &item : files) {
@@ -188,7 +219,7 @@ void App::save(Entry t, bool hist) {
     if (!q.exec())
         details->setText("记录写入失败 · " + q.lastError().text());
 }
-void App::erase(Entry t) {
+void App::erase(Entry t, bool alreadyDeleted) {
     if (t->job)
         return;
     retryNotice.clear();
@@ -197,10 +228,12 @@ void App::erase(Entry t) {
     paths.remove(keyPath(t->path));
     t->removed = true;
     queue.erase(t);
-    QSqlQuery q(db);
-    q.prepare("DELETE FROM tasks WHERE id=?");
-    q.addBindValue(t->id);
-    q.exec();
+    if (!alreadyDeleted) {
+        QSqlQuery q(db);
+        q.prepare("DELETE FROM tasks WHERE hist=0 AND id=?");
+        q.addBindValue(t->id);
+        q.exec();
+    }
     if (queue.items.isEmpty())
         nextNumber = 1;
 }
@@ -269,7 +302,7 @@ void App::importPaths(QStringList names) {
     w->setFuture(QtConcurrent::run(discover, names, setting("recursive", true).toBool()));
 }
 void App::probeVisibleRows() {
-    if (testing || processing || closing || retryScanning || imports || activePreviews >= 2 ||
+    if (testing || processing || closing || retryScanning || removingMissing || imports || activePreviews >= 2 ||
         isMinimized() || !table->isVisible() || stop->isVisible())
         return;
     // Re-evaluate the proxy's current viewport on each idle tick. Off-screen
@@ -432,10 +465,13 @@ void App::run(Entry t) {
     auto o = options(t, t->applied);
     t->cleanup = setting("cleanup", 0).toInt();
     t->archive = setting("archive").toString();
-    if (!stillSame(t)) {
-        finish(t, false, "源文件已被移动或更改，请移除后重新添加。", false);
+    const auto state = checkItem(t);
+    if (state != SourceState::Match) {
+        t->meta.insert("sourceState", int(state));
+        finish(t, false, state == SourceState::Missing ? "缺少原件" : "原件已变化", false);
         return;
     }
+    t->meta.remove("sourceState");
     QSet<QString> reserved;
     for (auto &i : queue.items)
         if (i->job)
@@ -523,7 +559,7 @@ void App::finish(Entry t, bool ok, QString msg, bool retryable) {
                 t->meta.contains("verifiedSize") && t->meta.contains("verifiedTime") &&
                 t->meta.value("verifiedSize").toLongLong() == t->outputSize &&
                 t->meta.value("verifiedTime").toLongLong() == t->outputTime;
-            if (t->canceled || closing || !outputMatches || !stillSame(t)) {
+            if (t->canceled || closing || !outputMatches || checkItem(t) != SourceState::Match) {
                 t->msg += "\n任务已中断或文件状态发生变化，已保留原文件。";
             } else if (t->cleanup == 1) {
                 if (!QFile::moveToTrash(t->path))
@@ -592,8 +628,91 @@ void App::cancel(Entry t) {
     }
     power->setCurrentIndex(0);
 }
+bool App::canRemoveMissing() const {
+    if (processing || closing || imports || retryScanning || checkingOutputs || removingMissing || activePreviews)
+        return false;
+    bool candidate = false;
+    for (const auto &t : queue.items) {
+        if (t->job)
+            return false;
+        candidate |= t->missingCandidate();
+    }
+    return candidate;
+}
+void App::removeMissing(QSet<QString> confirmed) {
+    if (!canRemoveMissing())
+        return;
+    QMap<QString, QString> candidates;
+    for (const auto &t : std::as_const(queue.items))
+        if (t->missingCandidate())
+            candidates.insert(t->id, t->path);
+    removingMissing = true;
+    retryNotice.clear();
+    updateAll();
+    auto *w = new QFutureWatcher<QSet<QString>>(this);
+    connect(w, &QFutureWatcherBase::finished, this, [this, w, candidates, confirmed] {
+        w->deleteLater();
+        removingMissing = false;
+        if (closing)
+            return;
+        const auto missing = w->result();
+        QList<Entry> recordsToRemove;
+        QStringList list;
+        QMap<QString, QString> current;
+        for (const auto &t : std::as_const(queue.items)) {
+            if (!t->missingCandidate())
+                continue;
+            current.insert(t->id, t->path);
+            if (missing.contains(t->id)) {
+                recordsToRemove.append(t);
+                list << QString("#%1  %2").arg(t->pos).arg(QDir::toNativeSeparators(t->path));
+            }
+        }
+        if (!canRemoveMissing() || candidates != current || (!confirmed.isEmpty() && confirmed != missing)) {
+            retryNotice = "队列或原件已变化，未移除任何记录";
+        } else if (missing.isEmpty()) {
+            retryNotice = "没有确认缺少原件的失败记录";
+        } else if (confirmed.isEmpty()) {
+            QMessageBox prompt(QMessageBox::Warning, "移除原件缺失的失败记录",
+                               QString("仅从队列移除 %1 条原件缺失的失败记录？\n保留所有文件和转换历史。")
+                                   .arg(list.size()), QMessageBox::NoButton, this);
+            prompt.setDetailedText(list.join('\n'));
+            auto remove = prompt.addButton(QString("移除 %1 条记录").arg(list.size()), QMessageBox::DestructiveRole);
+            prompt.setDefaultButton(prompt.addButton("取消", QMessageBox::RejectRole));
+            removingMissing = true;
+            prompt.exec();
+            removingMissing = false;
+            if (prompt.clickedButton() == remove && canRemoveMissing()) {
+                removeMissing(missing); // Recheck the entire candidate set after confirmation.
+                return;
+            }
+        } else {
+            // Commit queue-only deletions together. A missing row or SQL error
+            // leaves both the visible queue and conversion history untouched.
+            bool ok = db.transaction();
+            QSqlQuery q(db);
+            ok = ok && q.prepare("DELETE FROM tasks WHERE hist=0 AND id=?");
+            for (const auto &t : recordsToRemove) {
+                if (!ok)
+                    break;
+                q.bindValue(0, t->id);
+                ok = q.exec() && q.numRowsAffected() == 1;
+            }
+            if (ok && db.commit()) {
+                for (const auto &t : recordsToRemove)
+                    erase(t, true);
+                retryNotice = QString("已移除 %1 条记录，文件和历史均保留").arg(recordsToRemove.size());
+            } else {
+                db.rollback();
+                retryNotice = "队列写入失败，未移除任何记录";
+            }
+        }
+        updateAll();
+    });
+    w->setFuture(QtConcurrent::run(missingFiles, candidates));
+}
 void App::retryAvailable() {
-    if (processing || closing || retryScanning || imports)
+    if (processing || closing || retryScanning || removingMissing || imports)
         return;
     QList<FileStamp> files;
     for (const auto &t : std::as_const(queue.items)) {
@@ -607,39 +726,59 @@ void App::retryAvailable() {
     retryScanning = true;
     retryNotice.clear();
     updateAll();
-    auto *w = new QFutureWatcher<QSet<QString>>(this);
-    connect(w, &QFutureWatcherBase::finished, this, [this, w, count = files.size()] {
+    auto *w = new QFutureWatcher<SourceChecks>(this);
+    connect(w, &QFutureWatcherBase::finished, this, [this, w] {
         retryScanning = false;
         w->deleteLater();
         if (closing || processing || w->isCanceled())
             return;
-        const auto matches = w->result();
-        int ready = 0;
+        const auto results = w->result();
+        int ready = 0, missing = 0, changed = 0;
         db.transaction();
         for (const auto &t : std::as_const(queue.items)) {
-            if (t->status != Failed || t->job || !matches.contains(t->id))
+            auto state = results.constFind(t->id);
+            if (t->status != Failed || t->job || state == results.cend())
                 continue;
+            if (*state != SourceState::Match) {
+                if (*state == SourceState::Missing)
+                    ++missing;
+                else
+                    ++changed;
+                if (t->sourceState() != *state) {
+                    t->meta.insert("sourceState", int(*state));
+                    save(t);
+                }
+                continue;
+            }
             retry(t, -1, true);
             ++ready;
         }
         db.commit();
-        if (ready) {
+        if (ready || missing || changed) {
             emit queue.dataChanged(queue.index(0, 0), queue.index(queue.rowCount() - 1, queue.columnCount() - 1));
-            setFilter(Ready);
+            setFilter(ready ? Ready : Failed);
             table->scrollToTop();
         }
-        retryNotice = QString("%1 项已加入等待").arg(ready);
-        if (count > ready)
-            retryNotice += QString("，跳过 %1 项（文件缺失或已变化）").arg(count - ready);
-        if (ready)
-            retryNotice += "。点击开始转换";
+        retryNotice = QString("加入等待 %1 · 缺少原件 %2 · 已变化 %3").arg(ready).arg(missing).arg(changed);
         updateAll();
     });
-    w->setFuture(QtConcurrent::run(matchingFiles, files));
+    w->setFuture(QtConcurrent::run(checkSources, files));
 }
 void App::retry(Entry t, int overrideMode, bool batch) {
-    if (t->job || t->removed)
+    if (t->job || t->removed || removingMissing)
         return;
+    if (!batch && t->status == Failed) {
+        const auto state = checkItem(t);
+        if (state != SourceState::Match) {
+            t->meta.insert("sourceState", int(state));
+            save(t);
+            retryNotice = t->sourceHint();
+            queue.updateRow(t);
+            updateAll();
+            return;
+        }
+    }
+    t->meta.remove("sourceState");
     t->status = Ready;
     t->progress = 0;
     t->retry = 0;
@@ -660,7 +799,7 @@ void App::retry(Entry t, int overrideMode, bool batch) {
     schedule();
 }
 void App::toggleAll() {
-    if (retryScanning)
+    if (retryScanning || removingMissing)
         return;
     retryNotice.clear();
     if (processing) {

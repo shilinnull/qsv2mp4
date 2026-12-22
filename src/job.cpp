@@ -2,6 +2,7 @@
 #include "qsv.h"
 #include "flv_timing.h"
 #include "staging.h"
+#include "timestamp_repair.h"
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -16,6 +17,7 @@
 #include <QtCore/qt_windows.h>
 #include <tlhelp32.h>
 #include <cmath>
+#include <functional>
 #include <utility>
 
 namespace {
@@ -141,6 +143,7 @@ struct Media {
     int width = 0, height = 0, audioCount = 0;
     double duration = 0, videoDuration = 0, audioDuration = 0;
     qint64 frames = 0;
+    int ticksPerSecond = 0;
     QVariantMap map() const {
         QVariantMap data;
         if (!video.isEmpty()) data["video"] = video;
@@ -167,6 +170,9 @@ Media parseProbe(const QByteArray &json) {
             media.height = st["height"].toInt();
             media.videoDuration = st["duration"].toString().toDouble();
             media.frames = st["nb_frames"].toString().toLongLong();
+            const auto base = st["time_base"].toString().split('/');
+            if (base.size() == 2 && base.first() == "1")
+                media.ticksPerSecond = base.last().toInt();
         } else if (st["codec_type"] == "audio") {
             if (!media.audioCount++) {
                 media.audio = st["codec_name"].toString();
@@ -293,7 +299,8 @@ class JobRunner {
     // Polling happens in the worker thread only. FFmpeg reports out_time_us
     // on stdout. stderr is always drained separately and kept bounded.
     RunResult execute(const QString &program, const QStringList &args, int idleMs,
-                      const Step &step = {}) {
+                      const Step &step = {},
+                      const std::function<void(const QByteArray &)> &record = {}) {
         checkpoint();
         Child child;
         child.start(program, args, QIODevice::ReadOnly);
@@ -312,9 +319,18 @@ class JobRunner {
             const QByteArray out = child.readAllStandardOutput();
             err += child.readAllStandardError();
             if (err.size() > 8192) err = err.right(8192);
-            if (!out.isEmpty() && !step.name.isEmpty()) idle.restart();
+            if (!out.isEmpty() && (!step.name.isEmpty() || record)) idle.restart();
             result.data += out;
-            if (result.data.size() > 4 * 1024 * 1024)
+            if (record) {
+                qsizetype begin = 0, end;
+                while ((end = result.data.indexOf('\n', begin)) >= 0) {
+                    record(result.data.mid(begin, end - begin).trimmed());
+                    begin = end + 1;
+                }
+                result.data.remove(0, begin);
+                if (result.data.size() > 65536)
+                    throw Failure{"时间戳记录超出限制，已保留原件。"};
+            } else if (result.data.size() > 4 * 1024 * 1024)
                 throw Failure{"媒体信息异常，无法安全读取。"};
             if (!step.name.isEmpty()) {
                 qsizetype next;
@@ -343,6 +359,7 @@ class JobRunner {
                 return result;
             }
         } while (child.state() != QProcess::NotRunning);
+        if (record && !result.data.isEmpty()) record(result.data.trimmed());
         checkpoint();
         result.ok = child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0;
         result.error = QString::fromUtf8(err).trimmed();
@@ -369,7 +386,7 @@ class JobRunner {
     Media probe(const QStringList &input) {
         QStringList args{"-v", "error", "-of", "json", "-show_entries",
                          "format=format_name,duration:stream=codec_name,codec_type,width,height,"
-                         "duration,nb_frames:stream_disposition=attached_pic"};
+                         "duration,nb_frames,time_base:stream_disposition=attached_pic"};
         const auto p = execute(o.ffprobe, args + input, job ? 45000 : 4500);
         if (!p.ok) {
             if (job) throw Failure{"无法读取音视频信息，请检查文件是否完整。"
@@ -405,8 +422,52 @@ class JobRunner {
         return args;
     }
 
-    void verify(const QString &staged, const Media &source, const RunResult &mux,
-                double start, double end, bool requireAudio) {
+    QByteArray streamHashes(const QString &path, int tracks) {
+        const auto result = execute(o.ffmpeg, {"-nostdin", "-v", "error", "-xerror",
+            "-protocol_whitelist", "file", "-i", path, "-map", "0:V:0", "-map", "0:a?",
+            "-c", "copy", "-f", "streamhash", "-hash", "sha256", "-"}, 300000);
+        if (!result.ok || !result.error.isEmpty() || result.data.count("SHA256=") != tracks)
+            throw Failure{"无法核对时间戳修复前后的音视频内容，已保留原件。"};
+        return result.data;
+    }
+
+    // Analyse only a stream-copy output whose *only* diagnostic was a short
+    // backwards step on the decoded video clock. Never suppress a decode error.
+    QString repairClock(const QString &staged, const Media &output, int budget) {
+        report(percent, "核对画面显示顺序");
+        TimestampRepair track(output.ticksPerSecond);
+        const auto scan = execute(o.ffprobe, {"-v", "error", "-err_detect", "explode",
+            "-threads", QString::number(budget), "-select_streams", "V:0", "-show_packets",
+            "-show_frames", "-show_entries", "packet=pts,dts,pos:frame=pts,pkt_pos",
+            "-of", "compact=p=1:nk=0", "-protocol_whitelist", "file", "-i", staged},
+            300000, {}, [&track](const QByteArray &line) { track.add(line); });
+        if (!scan.ok || !scan.error.isEmpty()) return {};
+        const auto filter = track.filter(output.frames);
+        if (filter.isEmpty()) return {};
+        const QFileInfo file(staged);
+        const auto repaired = file.dir().filePath("repaired.mp4");
+        const auto free = QStorageInfo(file.absolutePath()).bytesAvailable();
+        if (free >= 0 && free < file.size() + 64 * 1024 * 1024)
+            throw Failure{"时间戳修复所需的临时磁盘空间不足，已保留原件。"};
+        report(percent, "修复局部时间戳");
+        auto args = ffmpeg();
+        args << "-n" << "-xerror" << "-copyts" << "-protocol_whitelist" << "file"
+             << "-i" << staged << "-map" << "0:V:0" << "-map" << "0:a?"
+             << "-c" << "copy" << "-bsf:v" << filter << "-avoid_negative_ts" << "disabled";
+        if (o.faststart) args << "-movflags" << "+faststart";
+        args << "-f" << "mp4" << repaired;
+        const auto copied = execute(o.ffmpeg, args, 300000, {"修复局部时间戳", percent, percent, output.duration});
+        if (!copied.ok || !copied.error.isEmpty() || copied.frames != output.frames) return {};
+        report(percent, "核对修复前后音视频内容");
+        if (streamHashes(staged, output.audioCount + 1) != streamHashes(repaired, output.audioCount + 1))
+            throw Failure{"时间戳修复前后音视频内容不一致，已保留原件。"};
+        log(QString("已修复 %1 帧的局部显示时间戳，修复前后各轨道内容摘要一致，正在重新完整解码。")
+            .arg(filter.count("eq(N,")));
+        return repaired;
+    }
+
+    void verify(QString &staged, const Media &source, const RunResult &mux,
+                double start, double end, bool requireAudio, bool repaired = false) {
         const QString stage = "校验音视频";
         report(start, stage);
         auto failed = [&](QString reason) {
@@ -463,7 +524,7 @@ class JobRunner {
             else args << "-fps_mode:v" << "passthrough" << "-enc_time_base:v" << "demux" << "-threads:v" << "1";
             return args << "-f" << "null" << "-";
         };
-        if (o.quickCheck && !o.mode && actual > 12 && output.frames > 0 && mux.frames > 0) {
+        if (o.quickCheck && !o.mode && !repaired && actual > 12 && output.frames > 0 && mux.frames > 0) {
             const QString fastStage = "核对视频包与音频";
             auto packets = execute(o.ffmpeg, decodeArgs(0, 0, true), 300000,
                                    {fastStage, start, start + (end - start) * .7, actual});
@@ -484,8 +545,21 @@ class JobRunner {
         }
         const auto decoded = execute(o.ffmpeg, decodeArgs(0, 0, false), 300000,
                                      {stage, percent, end, output.duration});
+        if (!repaired && !o.mode && decoded.ok && output.frames > 0 && output.frames <= 1000000 &&
+            decoded.frames == output.frames && mux.frames == output.frames && output.ticksPerSecond > 0 &&
+            (output.video == "hevc" || output.video == "h264") &&
+            TimestampRepair::onlyClockErrors(decoded.error)) {
+            auto fixed = repairClock(staged, output, budget);
+            if (!fixed.isEmpty()) {
+                verify(fixed, source, mux, percent, end, requireAudio, true);
+                staged = fixed;
+                return;
+            }
+        }
         if (!decoded.ok || decoded.frames <= 0 || !decoded.error.isEmpty())
             failed("输出音视频未通过完整解码校验。" + decoded.error.simplified().left(130));
+        if (repaired && (decoded.frames != mux.frames || output.frames != mux.frames))
+            failed("时间戳修复前后的视频帧数不一致。");
         if (mux.frames > 0 && decoded.frames + 1 < mux.frames)
             failed("输出文件中存在无法解码的视频帧。");
         log(QString("已完整解码 %1 帧，输出时长 %2 秒，%3 条音轨。")
@@ -589,7 +663,7 @@ void JobRunner::convert() {
     timing("媒体探测");
     const double verifyStart = o.mode ? 85. : o.quickCheck ? 65. : 32.;
     const double verifyEnd = work.accelerated() ? 88. : 99.9;
-    const QString staged = work.filePath("output.mp4");
+    QString staged = work.filePath("output.mp4");
     auto hw = o.mode ? hardwareFor(o) : "cpu";
     for (;;) {
         checkpoint();
