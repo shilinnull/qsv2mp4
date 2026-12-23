@@ -383,7 +383,7 @@ QWidget *App::about() {
     logo->setPixmap(qApp->windowIcon().pixmap(QSize(58, 58)));
     hero->addWidget(logo);
     auto *title = new QVBoxLayout;
-    title->addWidget(label("轻转 QSV", "brand"));
+    title->addWidget(label("qsv2mp4", "brand"));
     title->addWidget(label("版本 " + qApp->applicationVersion() + "  ·  Windows 64 位", "muted"));
     hero->addLayout(title, 1);
     auto *guide = button("使用说明", "log");
@@ -409,7 +409,7 @@ QWidget *App::about() {
             return;
         }
         QDialog reader(this);
-        reader.setWindowTitle("轻转 QSV 使用说明");
+        reader.setWindowTitle("qsv2mp4 使用说明");
         reader.resize(qBound(560, width() - 160, 780), qBound(380, height() - 100, 680));
         auto *layout = new QVBoxLayout(&reader);
         auto *text = new QTextBrowser;

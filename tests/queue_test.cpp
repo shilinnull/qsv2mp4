@@ -1,12 +1,12 @@
 /*
-PowerShell, from the project root after building LightQSV with MinGW and Ninja.
+PowerShell, from the project root after building qsv2mp4 with MinGW and Ninja.
 Use the same Qt, MinGW and FFmpeg binaries on PATH as for the main application.
 The executable runs offscreen, using a private SQLite database and generated media.
 
 $qt = qmake6 -query QT_INSTALL_PREFIX
 $dir = '.toolchain\queuetest'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-$objs = Get-ChildItem -LiteralPath 'build\CMakeFiles\LightQSV.dir' -Recurse -Filter '*.obj' | Where-Object { $_.Name -notin @('main.cpp.obj','app.rc.obj') } | ForEach-Object {
+$objs = Get-ChildItem -LiteralPath 'build\CMakeFiles\qsv2mp4.dir' -Recurse -Filter '*.obj' | Where-Object { $_.Name -notin @('main.cpp.obj','app.rc.obj') } | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination $dir
     Join-Path $dir $_.Name
 }
@@ -382,12 +382,12 @@ void tests() {
               "Quick check was reused as a verified output");
         pass("Quick history never substituted for full decoding");
     });
-    if (QFileInfo::exists("build/LightQSV.exe")) {
+    if (QFileInfo::exists("build/qsv2mp4.exe")) {
         const auto dst = dataRoot() + "/standalone";
-        execute(QFileInfo("build/LightQSV.exe").absoluteFilePath(),
+        execute(QFileInfo("build/qsv2mp4.exe").absoluteFilePath(),
                 {"--batch-test", dst, "0", sample, sample});
         check(QDir(dst).entryList({"*.mp4"}).size() == 1, "Standalone batch test");
-        pass("build/LightQSV.exe --batch-test with duplicate input");
+        pass("build/qsv2mp4.exe --batch-test with duplicate input");
     }
 }
 } // namespace

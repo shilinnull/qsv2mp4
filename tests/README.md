@@ -1,4 +1,4 @@
-# 轻转 QSV 1.1.1 回归测试
+# qsv2mp4 1.1.1 回归测试
 
 `job_test.cpp` 直接编译应用使用的 `Job`、磁盘暂存和 QSV 解析代码。测试在系统临时目录生成短片，退出后自动清理。它不会打开图形界面、写入任务数据库、移动源文件或触发关机。下文还列出独立的分段、音轨、写回与队列测试。测试项目不含视频素材。
 
@@ -13,7 +13,7 @@
 本机验证环境为 Windows 11 x64、Qt 6.7.3 MinGW、GCC 11.2 和 Gyan FFmpeg / FFprobe 8.1.1。编译使用 MinGW 自带的 zlib。请从项目根目录运行 PowerShell，并确保 Qt 的 `bin`、配套 MinGW 的 `bin` 以及 FFmpeg 的 `bin` 已加入当前终端的 PATH。FFmpeg 需要包含 `libx264` 和 `libx265`。
 
 ```powershell
-$base = Join-Path $env:TEMP ("LightQSV-test-" + [guid]::NewGuid().ToString("N"))
+$base = Join-Path $env:TEMP ("qsv2mp4-test-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $base | Out-Null
 $qt = qmake6 -query QT_INSTALL_PREFIX
 & "$qt\bin\moc.exe" src\job.h -f "job.h" -o "$base\jobmoc.cpp"
@@ -61,7 +61,7 @@ if ($LASTEXITCODE -ne 0) { throw "Build failed" }
 ### FLV 分段与时间戳
 
 ```powershell
-python tests/flv_test.py build/LightQSV.exe
+python tests/flv_test.py build/qsv2mp4.exe
 if ($LASTEXITCODE -ne 0) { throw "FLV tests failed" }
 ```
 

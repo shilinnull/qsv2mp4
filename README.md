@@ -1,6 +1,6 @@
-# 轻转 QSV 1.1.1
+# qsv2mp4 1.1.1
 
-Windows x64 本地批量转换器，使用 C++17、Qt 6 Widgets、SQLite 和 FFmpeg。常规使用直接打开 `dist/轻转QSV/轻转QSV.exe`，给其他电脑复制整个绿色版 ZIP 即可。
+Windows x64 本地批量转换器，使用 C++17、Qt 6 Widgets、SQLite 和 FFmpeg。常规使用直接打开 `dist/qsv2mp4/qsv2mp4.exe`，给其他电脑复制整个绿色版 ZIP 即可。
 
 - [操作说明](使用说明.md)
 - [测试报告](测试报告.md)
@@ -30,8 +30,8 @@ Windows x64 本地批量转换器，使用 C++17、Qt 6 Widgets、SQLite 和 FFm
 本次构建使用 Qt 6.7.3 的 MinGW 64 位套件，GCC 11.2，CMake 3.30.5，Ninja 1.12.1 和 Gyan FFmpeg 8.1.1 完整静态版。编译需有 Qt Widgets、Svg、Sql、Concurrent、SQLite 插件、配套 zlib、moc、rcc 和 windeployqt。无需 Python。项目使用 Qt 动态链接。
 
 1. 在安装好上述工具的电脑上双击 `build.cmd`。默认查找本机 Qt 6.7.3 及 PATH 内的 FFmpeg。
-2. 仅编译可运行 `.\build.cmd -BuildOnly`。产物 `build\LightQSV.exe` 依赖开发机 PATH 中的运行库和媒体工具。
-3. 完整构建先检查音轨布局，再用暂存的绿色版及其自带的媒体工具验证分段、时间戳和损坏输入处理。检查失败时保留原有发行包。通过后，脚本会把程序、插件、中文说明、媒体工具和许可部署到 `dist\轻转QSV`，并生成 `dist\轻转QSV-Windows-x64.zip`。重新打包前请关闭正在使用该目录的程序。脚本会更新同名发行文件。
+2. 仅编译可运行 `.\build.cmd -BuildOnly`。产物 `build\qsv2mp4.exe` 依赖开发机 PATH 中的运行库和媒体工具。
+3. 完整构建先检查音轨布局，再用暂存的绿色版及其自带的媒体工具验证分段、时间戳和损坏输入处理。检查失败时保留原有发行包。通过后，脚本会把程序、插件、中文说明、媒体工具和许可部署到 `dist\qsv2mp4`，并生成 `dist\qsv2mp4-Windows-x64.zip`。重新打包前请关闭正在使用该目录的程序。脚本会更新同名发行文件。
 
 其他安装位置可以从 PowerShell 显式指定，例如
 
@@ -56,7 +56,7 @@ Windows x64 本地批量转换器，使用 C++17、Qt 6 Widgets、SQLite 和 FFm
 | engine/qsv.cpp | QSV 分段读取、独立音轨识别和内嵌音轨条件检查 |
 | assets | 应用图标、矢量插画、资源清单和 Windows 版本信息 |
 
-偏好设置通过 QSettings 保存在 `%LOCALAPPDATA%\LightQSV\preferences.ini`，队列与历史保存在同目录的 `queue.sqlite`。任务记录按固定 Qt 6.5 数据流版本写入。变更字段时需同步调整保存和恢复逻辑，提供旧数据迁移。缩略图为预览缓存。删除历史不会触碰视频本体。
+偏好设置通过 QSettings 保存在 `%LOCALAPPDATA%\qsv2mp4\preferences.ini`，队列与历史保存在同目录的 `queue.sqlite`。从旧版升级时，程序在首次启动时把 `%LOCALAPPDATA%\LightQSV` 下的这两个文件复制到新目录。任务记录按固定 Qt 6.5 数据流版本写入。变更字段时需同步调整保存和恢复逻辑，提供旧数据迁移。缩略图为预览缓存。删除历史不会触碰视频本体。
 
 ## 校验与写入
 

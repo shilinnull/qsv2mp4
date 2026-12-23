@@ -868,7 +868,7 @@ void App::afterQueue() {
         return;
     }
     if (setting("toast", true).toBool() && tray->isVisible())
-        tray->showMessage("轻转 QSV · 本轮已结束",
+        tray->showMessage("qsv2mp4 · 本轮已结束",
                           QString("%1 个完成，%2 个失败").arg(sessionOk).arg(sessionFail));
     int action = power->currentIndex();
     power->setCurrentIndex(0);

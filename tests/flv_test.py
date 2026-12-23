@@ -1,6 +1,6 @@
 """Run from the project root with Python 3.10+, ffmpeg/ffprobe on PATH.
 
-    python tests/flv_test.py build/LightQSV.exe
+    python tests/flv_test.py build/qsv2mp4.exe
 
 No external media. Make an H.264/AAC segment with a malformed AMF terminator
 and a stale duration. Old concat produces two distinct presentation times

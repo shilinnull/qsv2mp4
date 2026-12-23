@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 $originalPath = $env:Path
 $build = Join-Path $PSScriptRoot 'build'
 $dist = Join-Path $PSScriptRoot 'dist'
-$name = '轻转QSV'
+$name = 'qsv2mp4'
 $stage = $null
 
 function Invoke-BuildTool([string]$Tool, [string[]]$Arguments) {
@@ -65,10 +65,10 @@ try {
     Write-Host "正在构建 $name（Qt $qtVersion，GCC $gccVersion）"
     Invoke-BuildTool $cmake @('-S', $PSScriptRoot, '-B', $build, '-G', 'Ninja',
         '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_PREFIX_PATH=$QtDir", "-DCMAKE_MAKE_PROGRAM=$ninja")
-    $targets = @('LightQSV')
+    $targets = @('qsv2mp4')
     if (!$BuildOnly) { $targets += @('AudioLayoutCheck', 'FlvReleaseCheck', 'TimestampCheck') }
     Invoke-BuildTool $cmake (@('--build', $build, '--parallel', $Jobs, '--target') + $targets)
-    $exe = (Get-Item -LiteralPath "$build\LightQSV.exe").FullName
+    $exe = (Get-Item -LiteralPath "$build\qsv2mp4.exe").FullName
     Write-Host "构建完成  $exe"
     if ($BuildOnly) { return }
 

@@ -2,11 +2,31 @@
 #include <windows.h>
 #include <objbase.h>
 
+// 旧版以 LightQSV 作为应用名，配置与队列落在同名目录。改名后首次启动时
+// 把这些文件复制过来，保留用户偏好和转换记录。
+static void migrateLegacyData(const QString &dir) {
+    if (QFileInfo::exists(dir + "/preferences.ini") || QFileInfo::exists(dir + "/queue.sqlite"))
+        return;
+    const QString local = qEnvironmentVariable(
+        "LOCALAPPDATA", QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation));
+    const QString legacy = local + "/LightQSV";
+    if (!QFileInfo(legacy).isDir() ||
+        QFileInfo(legacy).canonicalFilePath() == QFileInfo(dir).canonicalFilePath())
+        return;
+    for (const char *name : {"preferences.ini", "queue.sqlite", "queue.sqlite-wal", "queue.sqlite-shm"}) {
+        const QString source = legacy + "/" + name;
+        if (QFileInfo::exists(source))
+            QFile::copy(source, dir + "/" + name);
+    }
+}
 QString dataRoot() {
+    const bool test = qApp->property("testRoot").isValid();
     QString dir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    if (qApp->property("testRoot").isValid())
+    if (test)
         dir = qApp->property("testRoot").toString();
     QDir().mkpath(dir);
+    if (!test)
+        migrateLegacyData(dir);
     return dir;
 }
 static QSettings &config() {
@@ -25,9 +45,9 @@ QString mediaTool(const QString &name) {
 }
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
-    app.setApplicationName("LightQSV");
+    app.setApplicationName("qsv2mp4");
     app.setApplicationVersion("1.1.1");
-    app.setApplicationDisplayName("轻转 QSV");
+    app.setApplicationDisplayName("qsv2mp4");
     app.setStyle("Fusion");
     QTranslator translator;
     if (translator.load("qtbase_zh_CN", QLibraryInfo::path(QLibraryInfo::TranslationsPath)))
@@ -46,7 +66,7 @@ int main(int argc, char **argv) {
     QLockFile lock(dataRoot() + "/app.lock");
     lock.setStaleLockTime(0);
     if (!lock.tryLock(100)) {
-        QMessageBox::information(nullptr, "轻转 QSV", "程序已在运行，请检查任务栏或系统托盘。");
+        QMessageBox::information(nullptr, "qsv2mp4", "程序已在运行，请检查任务栏或系统托盘。");
         return 1;
     }
     if (shot && args.size() < 2)

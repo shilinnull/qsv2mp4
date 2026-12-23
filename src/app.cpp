@@ -33,7 +33,7 @@ void taskbar(HWND w, int pct, int state) {
 }
 } // namespace
 App::App() {
-    setWindowTitle("轻转 QSV");
+    setWindowTitle("qsv2mp4");
     setAcceptDrops(true);
     setMinimumSize(960, 660);
     probes.setMaxThreadCount(2);
@@ -54,7 +54,7 @@ App::App() {
     auto logo = label("");
     logo->setPixmap(QIcon(":/logo.svg").pixmap(QSize(38, 38)));
     logoRow->addWidget(logo);
-    logoRow->addWidget(label("轻转 QSV", "brand"));
+    logoRow->addWidget(label("qsv2mp4", "brand"));
     logoRow->addStretch();
     left->addLayout(logoRow);
     left->addSpacing(32);
@@ -107,7 +107,7 @@ App::App() {
         raise();
         activateWindow();
     };
-    menu->addAction("打开轻转 QSV", this, showMain);
+    menu->addAction("打开 qsv2mp4", this, showMain);
     menu->addAction("退出", this, [this] {
         quitNow = true;
         close();
@@ -117,7 +117,7 @@ App::App() {
             showMain();
     });
     tray->setContextMenu(menu);
-    tray->setToolTip("轻转 QSV");
+    tray->setToolTip("qsv2mp4");
     if (!qApp->property("testRoot").isValid() && QSystemTrayIcon::isSystemTrayAvailable())
         tray->show();
     selectPage(0);
@@ -501,7 +501,7 @@ void App::updateAll() {
             }
     details->setWordWrap(!retryNotice.isEmpty() && !processing);
     details->setToolTip(details->text());
-    tray->setToolTip(QString("轻转 QSV    %1%   %2/%3 已完成").arg(value / 10).arg(count[Done]).arg(n));
+    tray->setToolTip(QString("qsv2mp4    %1%   %2/%3 已完成").arg(value / 10).arg(count[Done]).arg(n));
     if (!testing && isVisible())
         taskbar(HWND(winId()), value / 10,
                 paused && !processing ? TBPF_PAUSED
@@ -710,7 +710,7 @@ void App::exportLog(Entry t) {
     if (list.isEmpty())
         return;
     auto name = QFileDialog::getSaveFileName(
-        this, "导出日志", "轻转QSV-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss") + ".txt",
+        this, "导出日志", "qsv2mp4-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss") + ".txt",
         "文本文件 (*.txt)");
     if (name.isEmpty())
         return;
